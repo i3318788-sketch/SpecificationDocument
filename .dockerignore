@@ -1,0 +1,36 @@
+# Frontend build context — the backend has its own server/.dockerignore
+# since it builds from the ./server context, not this one.
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Secrets — never bake these into an image layer.
+.env
+.env.*
+!.env.example
+
+# Not needed to build the frontend image; excluding it keeps the build
+# context (and any accidental COPY . .) from pulling in an unrelated service.
+server
+
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose*.yml
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Scratch/dev artifacts
+.scratch_*

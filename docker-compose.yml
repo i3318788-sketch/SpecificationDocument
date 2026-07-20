@@ -1,0 +1,44 @@
+# No Gemini API key appears anywhere in this file or either Dockerfile —
+# by design. The key is entered by the user in the app's Settings panel and
+# lives only in the browser's localStorage; it is never a build-time value,
+# so there is nothing secret to bake into an image layer. If a key were ever
+# needed here, it would be passed at *runtime* via `environment:` (or a
+# Docker secret) — never as a `build.args:` value, since build args land in
+# the image's layer history and `docker history` would expose it to anyone
+# with the image.
+
+services:
+  backend:
+    build:
+      context: ./server
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+    healthcheck:
+      # No curl/wget in the slim image — Node 20 has a stable global fetch,
+      # so this needs nothing extra installed just to self-check.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      args:
+        # Empty = same-origin relative /health and /convert, proxied by
+        # nginx.conf to the backend service by name. See the Dockerfile for
+        # why this can't be a container-network address like
+        # http://backend:3001 — VITE_CONVERT_API_URL is inlined into
+        # browser-side JS at build time, and the browser (unlike nginx)
+        # cannot resolve Compose's internal service DNS.
+        VITE_CONVERT_API_URL: ""
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

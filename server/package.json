@@ -1,0 +1,18 @@
+{
+  "name": "specbot-conversion-server",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Local companion server that converts legacy binary Office files (.doc, .ppt) to modern XML formats via LibreOffice, so the main app can extract their text.",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^2.2.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.7"
+  }
+}

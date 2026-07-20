@@ -1,0 +1,61 @@
+# Auto-merged by `docker compose up` whenever this file sits next to
+# docker-compose.yml — no extra flag needed. It swaps the production
+# build+serve setup for live source mounts and hot reload, so day-to-day
+# `docker compose up` picks up edits without an image rebuild.
+#
+# To run the real production setup instead (e.g. to sanity-check what
+# actually ships), explicitly ignore this file:
+#   docker compose -f docker-compose.yml up --build
+#
+# Note: the frontend's production port mapping (8080:80) is still declared
+# in the base file and stays published here too (Compose concatenates
+# `ports` lists rather than replacing them) — it's simply unused in dev mode
+# since nothing listens on port 80 until you build the real nginx image.
+# The frontend dev server is reachable at :5173.
+
+services:
+  backend:
+    build:
+      target: deps-dev
+    # Both services here get an explicit `dev` tag distinct from the base
+    # file's default (prod/nginx) image name — without it, `docker compose
+    # up` after a prior production build reuses that already-built image by
+    # name (Compose only rebuilds when the image is missing or --build is
+    # passed) and runs against the wrong stage entirely. Confirmed this
+    # exact failure for the frontend (`npm: not found` inside the nginx
+    # image) before adding these.
+    image: specificationdocument-project-backend:dev
+    volumes:
+      - ./server:/app
+      # Anonymous volume: keeps the container's own Linux-built
+      # node_modules (which now includes nodemon, a devDependency omitted
+      # from the production image) instead of letting the bind mount above
+      # shadow it with whatever's in ./server/node_modules on the host.
+      - /app/node_modules
+    # The deps-dev stage's own CMD (nodemon --legacy-watch) takes over here.
+    # Node's built-in `--watch` was tried first and rejected: it relies on
+    # inotify, which does not reliably fire for Docker Desktop's Windows
+    # bind mounts — confirmed directly (edited a file, the bind mount
+    # updated inside the container immediately, but the process never
+    # restarted). nodemon's --legacy-watch polls instead, which works
+    # regardless of the host OS or file-sharing backend.
+
+  frontend:
+    build:
+      target: base
+    image: specificationdocument-project-frontend:dev
+    volumes:
+      - .:/app
+      - /app/node_modules
+    command: ["npm", "run", "dev:frontend", "--", "--host", "0.0.0.0"]
+    ports:
+      - "5173:5173"
+    environment:
+      # Bare-metal-equivalent dev behavior: talk straight to the backend's
+      # published port rather than through nginx, which isn't running here.
+      - VITE_CONVERT_API_URL=http://localhost:3001
+      # Same bind-mount/inotify gap as the backend's nodemon flag, but for
+      # Vite's own dev-server watcher (see vite.config.js) — confirmed
+      # directly: without this, editing a source file produced zero HMR
+      # activity in the Vite log.
+      - CHOKIDAR_USEPOLLING=true

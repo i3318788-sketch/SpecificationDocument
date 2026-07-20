@@ -1,249 +1,436 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { 
-  Send, 
-  Bot, 
-  User, 
-  Bookmark, 
-  Sparkles, 
-  Copy, 
-  Check, 
-  AlertCircle,
-  BookOpen,
-  ArrowRight
+import React, { useState, useRef, useEffect, useCallback, memo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  Send, Bot, Sparkles, Copy, Check,
+  AlertCircle, BookOpen, ArrowRight
 } from 'lucide-react';
+
+// Renders the model's markdown-formatted answers (bold terms, bullet lists,
+// tables, short headings) using the app's own theme tokens instead of
+// react-markdown's unstyled defaults.
+const markdownComponents = {
+  p: ({ node, ...props }) => <p style={{ margin: '0 0 0.7rem', lineHeight: 1.5 }} {...props} />,
+  strong: ({ node, ...props }) => <strong style={{ fontWeight: 700 }} {...props} />,
+  ul: ({ node, ...props }) => <ul style={{ margin: '0 0 0.7rem', paddingLeft: '20px', lineHeight: 1.5 }} {...props} />,
+  ol: ({ node, ...props }) => <ol style={{ margin: '0 0 0.7rem', paddingLeft: '20px', lineHeight: 1.5 }} {...props} />,
+  li: ({ node, ...props }) => <li style={{ marginBottom: '0.4rem' }} {...props} />,
+  // More space above than below: a heading should read as attached to the
+  // content it introduces, with clear air separating it from what came before.
+  h1: ({ node, ...props }) => <h4 style={{ fontSize: '15px', fontWeight: 700, margin: '1.1rem 0 0.3rem' }} {...props} />,
+  h2: ({ node, ...props }) => <h4 style={{ fontSize: '14px', fontWeight: 700, margin: '1.1rem 0 0.3rem' }} {...props} />,
+  h3: ({ node, ...props }) => <h4 style={{ fontSize: '13.5px', fontWeight: 700, margin: '0.9rem 0 0.25rem' }} {...props} />,
+  a: ({ node, ...props }) => <a style={{ color: 'var(--primary-700)', fontWeight: 600 }} target="_blank" rel="noopener noreferrer" {...props} />,
+  code: ({ node, ...props }) => <code style={{ fontFamily: "'Courier New', monospace", fontSize: '0.92em', background: 'var(--surface-hover)', padding: '1px 4px', borderRadius: '4px' }} {...props} />,
+  table: ({ node, ...props }) => (
+    <div style={{ overflowX: 'auto', margin: '4px 0 10px' }}>
+      <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: '13px' }} {...props} />
+    </div>
+  ),
+  th: ({ node, ...props }) => <th style={{ textAlign: 'left', padding: '6px 10px', border: '1px solid var(--gray-200)', background: 'var(--surface-hover)', fontWeight: 700 }} {...props} />,
+  td: ({ node, ...props }) => <td style={{ padding: '6px 10px', border: '1px solid var(--gray-200)', verticalAlign: 'top' }} {...props} />,
+};
+
+const aiBubbleBg = 'var(--surface-2)';
+const aiBubbleBorder = 'var(--gray-200)';
+const aiBubbleText = 'var(--gray-900)';
+
+// One message bubble, memoized. This is the fix for the confirmed hot path:
+// with 2 messages in the list, streaming a 3rd re-rendered EVERY bubble on
+// EVERY streamed chunk (measured: 5 chunks -> 5 re-renders each, for
+// messages that never changed) — because `messages.map()` always re-runs
+// its callback, and without memoization every returned element re-renders
+// regardless of whether its own data changed. `.map()` preserves the object
+// reference for untouched messages (only the streaming message's entry is
+// replaced), so React.memo's default shallow-prop comparison is enough to
+// skip re-rendering every bubble except the one actually changing.
+const MessageBubble = memo(function MessageBubble({ msg, isGenerating, isCopied, onCopy, onRetryMessage, onOpenSettings }) {
+  const isUser = msg.sender === 'user';
+  return (
+    <div
+      className="animate-message"
+      style={{
+        display: 'flex', flexDirection: 'column', gap: '6px',
+        maxWidth: '85%',
+        marginLeft: isUser ? 'auto' : undefined,
+        marginRight: isUser ? undefined : 'auto',
+        alignItems: isUser ? 'flex-end' : 'flex-start',
+      }}
+    >
+      {/* Bubble */}
+      <div className="msg-bubble" style={{
+        position: 'relative',
+        padding: '14px 16px',
+        borderRadius: isUser ? '18px 18px 4px 18px' : '18px 18px 18px 4px',
+        fontSize: '14px', lineHeight: 1.7,
+        background: isUser ? 'var(--primary-500)' : aiBubbleBg,
+        color: isUser ? 'var(--on-accent)' : aiBubbleText,
+        border: isUser ? 'none' : `1px solid ${aiBubbleBorder}`,
+        boxShadow: isUser
+          ? '0 4px 16px rgba(106,168,176,0.35)'
+          : 'var(--shadow-sm)',
+      }}>
+        {/* Copy button — same style/behavior for both the user's own messages and AI responses */}
+        {(!msg.failed && !msg.retrying) && (
+          <div style={{ position: 'absolute', right: '10px', top: '10px', display: 'flex', alignItems: 'center' }}>
+            {isCopied && (
+              <span style={{
+                position: 'absolute', top: '-26px', right: 0,
+                fontSize: '10px', fontWeight: 700,
+                color: 'var(--on-accent)',
+                background: 'var(--success)',
+                padding: '2px 6px', borderRadius: '5px', whiteSpace: 'nowrap',
+                boxShadow: '0 2px 6px rgba(0,0,0,0.25)',
+              }}>
+                Copied
+              </span>
+            )}
+            <button
+              onClick={() => onCopy(msg.id, msg.text)}
+              title="Copy"
+              style={{
+                padding: '4px', borderRadius: '6px',
+                background: isUser ? 'rgba(31,41,51,0.12)' : 'var(--gray-100)',
+                border: `1px solid ${isUser ? 'rgba(31,41,51,0.22)' : 'var(--gray-200)'}`,
+                cursor: 'pointer', color: isUser ? 'var(--on-accent)' : 'var(--gray-400)', display: 'flex',
+                transition: 'all 0.2s',
+              }}
+              className="copy-msg-btn"
+              onMouseEnter={e => { if (!isUser) { e.currentTarget.style.background = 'var(--primary-100)'; e.currentTarget.style.color = 'var(--primary-700)'; } }}
+              onMouseLeave={e => { if (!isUser) { e.currentTarget.style.background = 'var(--gray-100)'; e.currentTarget.style.color = 'var(--gray-400)'; } }}
+            >
+              {isCopied ? <Check size={12} color={isUser ? 'var(--on-accent)' : 'var(--success)'} /> : <Copy size={12} />}
+            </button>
+          </div>
+        )}
+
+        <div style={{ whiteSpace: 'pre-wrap', paddingRight: (!msg.failed && !msg.retrying) ? '24px' : undefined }}>
+          {msg.failed ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+                <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px', color: msg.failed.isRateLimit ? 'var(--warning)' : 'var(--error)' }} />
+                <span>{msg.failed.message}</span>
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                {msg.failed.isModelNotFound && (
+                  <button
+                    onClick={onOpenSettings}
+                    style={{
+                      alignSelf: 'flex-start',
+                      padding: '6px 14px', borderRadius: '8px',
+                      background: 'var(--primary-500)', border: 'none',
+                      color: 'var(--on-accent)', fontSize: '12px', fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Open Settings
+                  </button>
+                )}
+                <button
+                  onClick={() => onRetryMessage(msg.retryQuery)}
+                  disabled={isGenerating}
+                  style={{
+                    alignSelf: 'flex-start',
+                    padding: '6px 14px', borderRadius: '8px',
+                    background: 'var(--primary-50)', border: '1.5px solid var(--primary-200)',
+                    color: 'var(--primary-700)', fontSize: '12px', fontWeight: 600,
+                    cursor: isGenerating ? 'not-allowed' : 'pointer', opacity: isGenerating ? 0.5 : 1,
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          ) : msg.retrying ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--gray-500)', fontStyle: 'italic' }}>
+              {[0, 1, 2].map(i => (
+                <div key={i} style={{
+                  width: '6px', height: '6px', borderRadius: '50%',
+                  background: 'var(--primary-400)',
+                  animation: `bounce-dots 1.4s ease-in-out ${i * 0.16}s infinite`,
+                }} />
+              ))}
+              Retrying… (attempt {msg.retrying.attempt}/{msg.retrying.maxAttempts})
+            </div>
+          ) : isUser ? msg.text : (
+            <div className="msg-markdown">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                {msg.text}
+              </ReactMarkdown>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+// The message list + thinking indicator, memoized as a unit and separated
+// from the input form specifically so typing doesn't touch it — measured:
+// with `input` state living in the same component as this list, 15
+// keystrokes triggered 90 render events (15x re-renders of every message
+// bubble, the list, and the root) for zero actual content change.
+const MessageList = memo(function MessageList({ messages, isGenerating, copiedId, onCopy, onRetryMessage, onOpenSettings }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {messages.map((msg) => (
+        <MessageBubble
+          key={msg.id}
+          msg={msg}
+          isGenerating={isGenerating}
+          isCopied={copiedId === msg.id}
+          onCopy={onCopy}
+          onRetryMessage={onRetryMessage}
+          onOpenSettings={onOpenSettings}
+        />
+      ))}
+
+      {/* Thinking indicator */}
+      {isGenerating && (
+        <div className="animate-message" style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '85%', alignItems: 'flex-start' }}>
+          <div style={{ fontSize: '10px', color: 'var(--gray-400)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', paddingLeft: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Bot size={10} color="var(--primary-500)" />
+            SpecBot AI · Analyzing...
+          </div>
+          <div style={{
+            padding: '16px 20px', borderRadius: '18px 18px 18px 4px',
+            background: aiBubbleBg, border: `1px solid ${aiBubbleBorder}`,
+            boxShadow: 'var(--shadow-sm)',
+            display: 'flex', alignItems: 'center', gap: '6px',
+          }}>
+            {[0, 1, 2].map(i => (
+              <div key={i} style={{
+                width: '8px', height: '8px', borderRadius: '50%',
+                background: 'var(--primary-400)',
+                animation: `bounce-dots 1.4s ease-in-out ${i * 0.16}s infinite`,
+              }} />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
 
 export default function ChatContainer({
   messages,
   onSendMessage,
+  onRetryMessage,
   isGenerating,
-  apiKey,
   hasDocs,
-  onSelectDocAndSource
+  hasApiKey,
+  onOpenSettings,
 }) {
   const [input, setInput] = useState('');
   const [copiedId, setCopiedId] = useState(null);
   const chatEndRef = useRef(null);
 
-  const isKeyValid = apiKey && apiKey.startsWith('AIzaSy');
-
-  // Auto-scroll to bottom of chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isGenerating]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!input.trim() || isGenerating || !isKeyValid || !hasDocs) return;
-    
+    if (!input.trim() || isGenerating || !hasDocs || !hasApiKey) return;
     onSendMessage(input.trim());
     setInput('');
   };
 
-  const handleCopy = (id, text) => {
+  // Stable reference (empty deps) so it never breaks MessageList's memoization.
+  const handleCopy = useCallback((id, text) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
-  };
+  }, []);
 
   const sampleQuestions = [
-    "What concrete grade and mix is specified for foundations?",
+    "What concrete grade is specified for foundations?",
     "What are the wall insulation requirements and R-values?",
-    "Are there any specific plumbing pipe materials or brands mentioned?",
-    "What flooring finishes are specified for living areas and bedrooms?"
+    "Are there specific plumbing pipe materials mentioned?",
+    "What flooring finishes are specified for living areas?",
   ];
 
+  const inputBorder = 'var(--gray-200)';
+  const inputBg = 'var(--white)';
+  const inputText = 'var(--gray-900)';
+
   return (
-    <div className="w-full md:w-[450px] lg:w-[500px] h-full flex flex-col bg-[#0f172a] overflow-hidden">
-      {/* Header */}
-      <div className="p-4 border-b border-gray-800 flex items-center justify-between bg-gray-900/40">
-        <div className="flex items-center gap-2">
-          <div className="p-1.5 bg-indigo-500/10 text-indigo-400 rounded-lg">
-            <Bot className="w-5 h-5 animate-pulse" />
-          </div>
-          <div>
-            <h2 className="text-sm font-semibold text-white">AI Specification Assistant</h2>
-            <p className="text-[10px] text-gray-500">Retrieval-Augmented Chatbot</p>
-          </div>
+    <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: 'var(--gray-50)', overflow: 'hidden' }}>
+      {/* Message Area */}
+      <div style={{ flex: 1, overflowY: 'auto', padding: '20px' }}>
+        <div style={{ maxWidth: '720px', width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px', minHeight: '100%' }}>
+
+          {!hasApiKey && (
+            <div style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+              padding: '14px 18px', borderRadius: '12px',
+              background: 'var(--warning-light)',
+              border: '1.5px solid var(--warning-text)',
+              color: 'var(--warning-text)',
+            }}>
+              <span style={{ fontSize: '13px', fontWeight: 600 }}>
+                Add your Gemini API key in Settings to start
+              </span>
+              <button
+                onClick={onOpenSettings}
+                style={{
+                  flexShrink: 0, padding: '7px 14px', borderRadius: '8px',
+                  background: 'var(--warning-text)', border: 'none', color: 'var(--on-warning)',
+                  fontSize: '12px', fontWeight: 700, cursor: 'pointer',
+                }}
+              >
+                Open Settings
+              </button>
+            </div>
+          )}
+
+          {messages.length === 0 ? (
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', padding: '40px 20px', margin: 'auto 0' }}>
+              <div style={{
+                width: '64px', height: '64px', borderRadius: '20px',
+                background: 'var(--grad-blue-soft)',
+                border: '1px solid var(--primary-200)',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                marginBottom: '20px',
+              }}>
+                <Sparkles size={28} color="var(--primary-500)" />
+              </div>
+
+              <h3 style={{ fontFamily: 'var(--font-heading)', fontSize: '20px', fontWeight: 700, color: 'var(--primary-900)', marginBottom: '8px' }}>
+                How can I assist you today?
+              </h3>
+              <p style={{ fontSize: '14px', color: 'var(--gray-500)', maxWidth: '340px', marginBottom: '32px', lineHeight: 1.7 }}>
+                Ask questions about concrete mix, material brands, insulation specs, or any detail from your uploaded specification document.
+              </p>
+
+              {!hasDocs ? (
+                <div style={{
+                  background: 'var(--primary-50)', border: '1.5px solid var(--primary-200)',
+                  borderRadius: '14px', padding: '16px 20px', maxWidth: '360px',
+                  display: 'flex', alignItems: 'flex-start', gap: '12px', textAlign: 'left',
+                }}>
+                  <BookOpen size={18} color="var(--primary-500)" style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div>
+                    <p style={{ fontSize: '13px', fontWeight: 700, color: 'var(--primary-700)', marginBottom: '4px' }}>Upload a Specification</p>
+                    <p style={{ fontSize: '12px', color: 'var(--primary-600)', lineHeight: 1.6 }}>
+                      Upload PDF, Word, Excel/CSV, TXT, MD, RTF, JSON, HTML, or image files using the button above to start analyzing. Multiple files can be indexed into the same session.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ width: '100%', maxWidth: '440px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <p style={{ fontSize: '11px', fontWeight: 700, color: 'var(--gray-400)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>
+                    Suggested Questions
+                  </p>
+                  {sampleQuestions.map((q, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => !isGenerating && hasApiKey && onSendMessage(q)}
+                      disabled={isGenerating || !hasApiKey}
+                      style={{
+                        width: '100%', padding: '12px 16px', textAlign: 'left',
+                        background: aiBubbleBg, border: `1.5px solid ${aiBubbleBorder}`,
+                        borderRadius: '12px', fontSize: '13px', color: 'var(--gray-700)',
+                        cursor: (isGenerating || !hasApiKey) ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                        gap: '12px', transition: 'all 0.2s', fontWeight: 500,
+                        opacity: (isGenerating || !hasApiKey) ? 0.5 : 1,
+                      }}
+                      onMouseEnter={e => { if (!isGenerating && hasApiKey) { e.currentTarget.style.borderColor = 'var(--primary-300)'; e.currentTarget.style.background = 'var(--primary-50)'; e.currentTarget.style.color = 'var(--primary-700)'; } }}
+                      onMouseLeave={e => { e.currentTarget.style.borderColor = aiBubbleBorder; e.currentTarget.style.background = aiBubbleBg; e.currentTarget.style.color = 'var(--gray-700)'; }}
+                    >
+                      <span>{q}</span>
+                      <ArrowRight size={14} style={{ flexShrink: 0, color: 'var(--primary-400)' }} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <MessageList
+              messages={messages}
+              isGenerating={isGenerating}
+              copiedId={copiedId}
+              onCopy={handleCopy}
+              onRetryMessage={onRetryMessage}
+              onOpenSettings={onOpenSettings}
+            />
+          )}
+          <div ref={chatEndRef} />
         </div>
       </div>
 
-      {/* Message Area */}
-      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
-        {messages.length === 0 ? (
-          <div className="flex-1 flex flex-col items-center justify-center text-center p-6 my-auto select-none">
-            <div className="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 mb-4 animate-bounce">
-              <Sparkles className="w-6 h-6" />
-            </div>
-            
-            <h3 className="text-base font-semibold text-white mb-2">How can I help you today?</h3>
-            <p className="text-xs text-gray-400 max-w-xs mb-6">
-              Ask any question about concrete mix, brand specifications, thickness, finishes, or electrical schedules in your uploaded document.
-            </p>
-
-            {!isKeyValid ? (
-              <div className="w-full max-w-sm bg-amber-500/10 border border-amber-500/20 rounded-xl p-4 mb-6 flex items-start gap-3 text-left">
-                <AlertCircle className="w-5 h-5 text-amber-500 flex-shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-xs font-semibold text-amber-400">API Key Required</p>
-                  <p className="text-[10px] text-amber-500/90 mt-1 leading-relaxed">
-                    Please paste your Gemini API Key in the settings sidebar. A key is required to create embeddings and generate answers.
-                  </p>
-                </div>
-              </div>
-            ) : !hasDocs ? (
-              <div className="w-full max-w-sm bg-indigo-500/10 border border-indigo-500/20 rounded-xl p-4 mb-6 flex items-start gap-3 text-left">
-                <BookOpen className="w-5 h-5 text-indigo-400 flex-shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-xs font-semibold text-indigo-400">Upload Specification</p>
-                  <p className="text-[10px] text-indigo-300/80 mt-1 leading-relaxed">
-                    Upload a specification PDF/TXT file, or click "Load Demo Document" in the sidebar to populate the system.
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div className="w-full max-w-sm flex flex-col gap-2">
-                <p className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider text-left pl-1">Suggested Questions</p>
-                {sampleQuestions.map((q, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => onSendMessage(q)}
-                    className="w-full p-2.5 text-left text-xs bg-gray-900/60 hover:bg-indigo-600/10 border border-gray-800/80 hover:border-indigo-500/30 rounded-lg text-gray-300 hover:text-white transition duration-150 flex items-center justify-between group cursor-pointer"
-                  >
-                    <span className="truncate pr-4">{q}</span>
-                    <ArrowRight className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 text-indigo-400 transition-opacity flex-shrink-0" />
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="flex flex-col gap-4">
-            {messages.map((msg) => {
-              const isUser = msg.sender === 'user';
-              return (
-                <div 
-                  key={msg.id} 
-                  className={`flex flex-col gap-1.5 max-w-[85%] animate-message ${
-                    isUser ? 'ml-auto items-end' : 'mr-auto items-start'
-                  }`}
-                >
-                  {/* Sender Name/Icon */}
-                  <div className="flex items-center gap-1.5 text-[10px] text-gray-500 font-semibold uppercase tracking-wider px-1">
-                    {isUser ? (
-                      <>
-                        <span>You</span>
-                        <User className="w-3 h-3 text-gray-400" />
-                      </>
-                    ) : (
-                      <>
-                        <Bot className="w-3 h-3 text-indigo-400" />
-                        <span>AI Assistant</span>
-                      </>
-                    )}
-                  </div>
-
-                  {/* Message Bubble */}
-                  <div 
-                    className={`relative p-3.5 rounded-2xl text-xs leading-relaxed selection:bg-indigo-500/30 ${
-                      isUser 
-                        ? 'bg-indigo-600 text-white rounded-tr-none' 
-                        : 'bg-gray-900/60 border border-gray-800 text-gray-200 rounded-tl-none shadow-md'
-                    }`}
-                  >
-                    {/* Copy Button for AI Messages */}
-                    {!isUser && (
-                      <button
-                        onClick={() => handleCopy(msg.id, msg.text)}
-                        className="absolute right-2.5 top-2.5 p-1 bg-gray-800/80 hover:bg-gray-800 text-gray-400 hover:text-white rounded border border-gray-700/50 transition duration-150"
-                        title="Copy message"
-                      >
-                        {copiedId === msg.id ? (
-                          <Check className="w-3 h-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3 h-3" />
-                        )}
-                      </button>
-                    )}
-
-                    {/* Styled Paragraphs */}
-                    <div className="whitespace-pre-wrap font-sans pr-4">
-                      {msg.text}
-                    </div>
-
-                    {/* Retrieved Sources for AI Messages */}
-                    {!isUser && msg.sources && msg.sources.length > 0 && (
-                      <div className="mt-4 pt-3 border-t border-gray-800/60 flex flex-col gap-2">
-                        <div className="flex items-center gap-1 text-[9px] font-semibold text-gray-500 uppercase tracking-wider">
-                          <Bookmark className="w-3 h-3 text-indigo-400" />
-                          <span>Cited Sources ({msg.sources.length})</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {msg.sources.map((src, sIdx) => (
-                            <button
-                              key={sIdx}
-                              onClick={() => onSelectDocAndSource(src.docId, msg.sources)}
-                              className="px-2 py-1 bg-gray-800/50 border border-gray-800 hover:border-indigo-500/40 text-gray-400 hover:text-indigo-300 rounded text-[9px] font-mono flex items-center gap-1 transition duration-150 cursor-pointer"
-                              title="Click to view and highlight in document viewer"
-                            >
-                              <span className="truncate max-w-[80px]">{src.docName}</span>
-                              <span className="text-[8px] bg-gray-900 text-indigo-400 px-1 rounded font-sans">
-                                {Math.round(src.similarity * 100)}%
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            
-            {/* Loading/Streaming indicator */}
-            {isGenerating && (
-              <div className="flex flex-col gap-1.5 max-w-[85%] mr-auto items-start">
-                <div className="flex items-center gap-1.5 text-[10px] text-gray-500 font-semibold uppercase tracking-wider px-1">
-                  <Bot className="w-3 h-3 text-indigo-400 animate-spin" />
-                  <span>Thinking...</span>
-                </div>
-                <div className="bg-gray-900/60 border border-gray-800 p-4 rounded-2xl rounded-tl-none flex items-center gap-1">
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce"></div>
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce [animation-delay:0.2s]"></div>
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce [animation-delay:0.4s]"></div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-        <div ref={chatEndRef} />
-      </div>
-
-      {/* Input Box */}
-      <div className="p-4 border-t border-gray-800 bg-gray-950/20">
-        <form onSubmit={handleSubmit} className="flex gap-2">
+      {/* Input — floats directly over the chat background, no surrounding box/bar */}
+      <div style={{ padding: '16px 20px 20px' }}>
+        <form onSubmit={handleSubmit} style={{ maxWidth: '720px', margin: '0 auto', display: 'flex', gap: '10px' }}>
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            disabled={isGenerating || !isKeyValid || !hasDocs}
-            placeholder={
-              !isKeyValid 
-                ? "Enter API Key to start chatting..." 
-                : !hasDocs 
-                  ? "Upload a document to start chatting..." 
-                  : "Ask about concrete mix, brand, insulation, etc..."
-            }
-            className="flex-1 px-4 py-2.5 bg-gray-900 border border-gray-800 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/20 rounded-xl text-xs text-white focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
+            disabled={isGenerating || !hasDocs || !hasApiKey}
+            placeholder="Ask something"
+            style={{
+              flex: 1, padding: '12px 18px',
+              background: inputBg,
+              border: `1.5px solid ${inputBorder}`,
+              borderRadius: '12px', fontSize: '14px',
+              color: inputText, transition: 'all 0.2s',
+              opacity: (!hasDocs || !hasApiKey || isGenerating) ? 0.5 : 1,
+            }}
+            onFocus={e => e.target.style.borderColor = 'var(--primary-400)'}
+            onBlur={e => e.target.style.borderColor = inputBorder}
           />
           <button
             type="submit"
-            disabled={!input.trim() || isGenerating || !isKeyValid || !hasDocs}
-            className="p-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl transition duration-150 disabled:opacity-50 disabled:hover:bg-indigo-600 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
+            disabled={!input.trim() || isGenerating || !hasDocs || !hasApiKey}
+            style={{
+              padding: '12px 18px',
+              background: 'var(--primary-500)',
+              border: 'none', borderRadius: '12px',
+              color: 'var(--on-accent)', cursor: 'pointer',
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              transition: 'all 0.2s', flexShrink: 0,
+              opacity: (!input.trim() || isGenerating || !hasDocs || !hasApiKey) ? 0.5 : 1,
+              boxShadow: '0 4px 12px rgba(106,168,176,0.35)',
+            }}
           >
-            <Send className="w-4 h-4" />
+            <Send size={16} />
           </button>
         </form>
       </div>
+
+      <style>{`
+        @keyframes bounce-dots {
+          0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+          40%           { transform: scale(1);   opacity: 1; }
+        }
+        .msg-bubble .copy-msg-btn { opacity: 0; }
+        .msg-bubble:hover .copy-msg-btn,
+        .msg-bubble .copy-msg-btn:focus-visible {
+          opacity: 1;
+        }
+
+        /* A markdown "loose list" (blank line between bullets in the raw
+           source — common in model output) wraps each item's text in its
+           own <p>, stacking a full paragraph margin on top of the <li>'s
+           own margin on every single bullet. This was the actual source of
+           "far too loose" bullet spacing, not the <li> margin itself — the
+           <li> margin alone is already enough breathing room. */
+        .msg-markdown li > p { margin: 0 !important; }
+
+        /* Sub-bullets: each nesting level was stacking its own full list +
+           item margin on top of the level above it, so spacing ballooned
+           with depth. Tighter, fixed spacing regardless of depth instead. */
+        .msg-markdown li ul,
+        .msg-markdown li ol {
+          margin: 0.3rem 0 !important;
+        }
+        .msg-markdown li li { margin-bottom: 0.25rem !important; }
+
+        /* No stray gap at the very top/bottom of a response — the bubble's
+           own padding already provides that. */
+        .msg-markdown > *:first-child { margin-top: 0 !important; }
+        .msg-markdown > *:last-child { margin-bottom: 0 !important; }
+      `}</style>
     </div>
   );
 }
